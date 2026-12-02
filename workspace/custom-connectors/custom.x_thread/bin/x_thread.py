@@ -509,6 +509,69 @@ def _extract_json_array(text: str, start: int):
     return None
 
 
+def _tolerant_unescape(s: str) -> str:
+    """Unescape one JSON-string layer, tolerating JS-only escapes (\\x3C
+    and friends) that strict json.loads rejects: unknown escapes keep a
+    literal backslash so the inner JSON still parses."""
+    out = []
+    simple = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n in simple:
+                out.append(simple[n])
+                i += 2
+                continue
+            if n == "u":
+                hp = s[i + 2 : i + 6]
+                if len(hp) == 4 and all(ch in "0123456789abcdefABCDEF" for ch in hp):
+                    out.append(chr(int(hp, 16)))
+                    i += 6
+                    continue
+            out.append("\\\\")
+            out.append(n)
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def _article_blocks_escaped(page_html: str):
+    """Fallback blocks extraction on the raw (still-escaped) page HTML.
+    The naive unescape in article_full_text corrupts articles whose text
+    carries JS-only escapes such as \\x3C, so bracket-match the array in
+    escaped form (\\" toggles string state) and unescape tolerantly."""
+    m = re.search(r'\\"blocks\\":\[', page_html)
+    if not m:
+        return None
+    start = m.end() - 1
+    depth = 0
+    in_str = False
+    i = start
+    while i < len(page_html):
+        c = page_html[i]
+        if c == "\\":
+            if i + 1 < len(page_html) and page_html[i + 1] == '"':
+                in_str = not in_str
+            i += 2
+            continue
+        if not in_str:
+            if c == "[":
+                depth += 1
+            elif c == "]":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(_tolerant_unescape(page_html[start : i + 1]))
+                    except Exception:
+                        return None
+        i += 1
+    return None
+
+
 def article_code_blocks(page_html: str) -> list:
     """Code blocks in an article render as x-article-code divs in the page
     HTML, outside content_state. Extract their plain text in order."""
@@ -539,6 +602,8 @@ def article_full_text(html: str, title, preview):
     if start < 0:
         return None
     blocks = _extract_json_array(un, start)
+    if not blocks:
+        blocks = _article_blocks_escaped(html)
     if not blocks:
         return None
     parts = []  # ("text", str) or ("atomic", None) placeholders, in order
