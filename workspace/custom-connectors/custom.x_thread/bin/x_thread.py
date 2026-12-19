@@ -249,16 +249,160 @@ MEDIA_MAX_FILES = 20
 MEDIA_MAX_BYTES = 20 * 1024 * 1024
 
 
+
+# --- syndication signature params -------------------------------------------
+# Since 2026-12-19, cdn.syndication.twimg.com/tweet-result requires extra
+# id-derived query params plus an embed Origin header; without them it
+# returns 403 {"error":"Forbidden."} for every id. The derivation below is a
+# Python port of getSignature from vercel/react-tweet PR #229, verified to
+# produce byte-identical params to the JS original for 12 sample ids and to
+# fetch 200s live. No account, cookie or credential is involved: params are
+# derived from the public post id only.
+import math as _math
+import string as _string
+_MASK32 = 0xFFFFFFFF
+_B36_DIGITS = _string.digits + _string.ascii_lowercase
+
+def _to_int32(x):
+    x = int(x) & _MASK32
+    return x - 0x100000000 if x >= 0x80000000 else x
+
+def _to_uint32(x):
+    return int(x) & _MASK32
+
+def _imul(a, b):
+    return _to_int32(_to_uint32(a) * _to_uint32(b))
+
+def _js_num_str(x):
+    """JS Number.prototype.toString(): shortest round-trip decimal."""
+    s = repr(float(x))
+    if 'e' in s:
+        mant, exp = s.split('e')
+        exp = int(exp)
+        if -6 < exp < 21:
+            digits = mant.replace('.', '').lstrip('-')
+            sign = '-' if mant.startswith('-') else ''
+            if exp >= len(digits) - 1:
+                return sign + digits + '0' * (exp - (len(digits) - 1))
+            return sign + digits[:exp+1] + '.' + digits[exp+1:]
+        sign = '+' if exp >= 0 else '-'
+        return f"{mant}e{sign}{abs(exp)}"
+    if s.endswith('.0'):
+        s = s[:-2]
+    return s
+
+def _js_base36(x):
+    """JS Number.prototype.toString(36)."""
+    if x == 0:
+        return "0"
+    ip = int(x)
+    frac = x - ip
+    s = ""
+    n = ip
+    while n:
+        s = _B36_DIGITS[n % 36] + s
+        n //= 36
+    s = s or "0"
+    if frac:
+        from fractions import Fraction
+        s += "."
+        digits = []
+        f = frac
+        for _ in range(32):
+            f *= 36
+            d = int(f)
+            digits.append(d)
+            f -= d
+            # stop when the truncated string round-trips to the same double,
+            # mirroring V8 radix conversion precision
+            cand = Fraction(ip)
+            for i, dd in enumerate(digits, 1):
+                cand += Fraction(dd, 36 ** i)
+            if float(cand) == x or f == 0:
+                if f >= 0.5:
+                    # V8 rounds the final radix digit to nearest
+                    j = len(digits) - 1
+                    while j >= 0 and digits[j] == 35:
+                        digits[j] = 0
+                        j -= 1
+                    if j >= 0:
+                        digits[j] += 1
+                break
+        s += "".join(_B36_DIGITS[d] for d in digits)
+    return s
+
+def _js_base36_value(x):
+    """Shortest base36 string (rounded at final digit) that round-trips,
+    mirroring V8 Number.prototype.toString(36) output for these values."""
+    from fractions import Fraction
+    fx = Fraction(x)
+    for k in range(0, 33):
+        scaled = fx * (36 ** k)
+        n = int(scaled + Fraction(1, 2))  # round half up (values are positive)
+        if float(Fraction(n, 36 ** k)) == x:
+            s = ""
+            m = n
+            while m:
+                s = _B36_DIGITS[m % 36] + s
+                m //= 36
+            s = s or "0"
+            if k:
+                s = s.rjust(k + 1, "0")
+                s = s[:-k] + "." + s[-k:]
+                s = s.rstrip("0").rstrip(".")
+            return s
+    return _js_base36(x)
+
+def _get_signature(pid):
+    seed = 9
+    for c in pid:
+        seed = _imul(seed ^ ord(c), 9 ** 9)
+    seed = _to_int32(seed ^ (_to_uint32(seed) >> 9))
+    state = [seed]
+    def rand():
+        state[0] += 0x6d2b79f5
+        h = state[0]
+        h = _imul(h ^ (_to_uint32(h) >> 15), h | 1)
+        h = _to_int32(h ^ _to_int32(h + _imul(h ^ (_to_uint32(h) >> 7), h | 61)))
+        return (_to_uint32(h ^ (_to_uint32(h) >> 14))) / 2 ** 32
+    def byte():
+        return int(rand() * 256)
+    def range_(lo, hi):
+        return float(f"{(byte() * (hi - lo)) / 255 + lo:.2f}")
+    params = {}
+    i = 0
+    while i < range_(4, 10):
+        name = _js_base36(rand())[2:8]
+        num = float(pid) * byte()
+        digits = _js_num_str(num)[-int(range_(7, 15)):]
+        digits = digits.split('e')[0] or '-1'
+        reversed_ = digits[::-1].replace('0', '')
+        value = _js_base36_value((float(reversed_) if reversed_ else 0) * _math.pi).replace('.', '8', 1)
+        params[name] = value
+        i += 1
+    return params
+
+
+
+def _get_token(post_id):
+    """react-tweet getToken: ((id / 1e15) * pi) in base36, zeros/dot stripped.
+    A literal token worked while the endpoint did not validate it;
+    since 2026-12-19 it does, so the token is derived per post."""
+    return re.sub(r"(0+|\.)", "", _js_base36_value((float(post_id) / 1e15) * _math.pi))
+
 class Syndication:
     def fetch(self, post_id: str):
         """Return the tweet JSON dict, {'__status': ...} for HTTP errors
         and for tombstones (with 'tombstone_text'), or None for
         transport/parse failures."""
-        path = f"/tweet-result?id={post_id}&lang=en&token=0"
+        path = f"/tweet-result?id={post_id}&lang=en&token={_get_token(post_id)}"
+        for _k, _v in _get_signature(post_id).items():
+            path += f"&{_k}={_v}"
         try:
             status, _headers, body = SYND_CLIENT.get(
                 path,
-                headers={"user-agent": USER_AGENT, "accept": "application/json"},
+                headers={"user-agent": USER_AGENT, "accept": "application/json",
+                         "origin": "https://platform.twitter.com"},
             )
         except Exception as e:
             if DIRECT_NETWORK:
